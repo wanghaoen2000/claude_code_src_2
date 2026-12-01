@@ -284,6 +284,230 @@ Skill frontmatter parsing and inline shell with `alwaysAllowRules.command: allow
 
 ---
 
+---
+
+## Finding 6 — Remote session `update_environment_variables` is unrestricted (session-ingress RCE)
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **CRITICAL** |
+| **Location** | `src/cli/structuredIO.ts` (~348–356), `src/cli/remoteIO.ts` (~98–99), `src/cli/transports/SSETransport.ts` (~448–457) |
+
+### Description
+
+`StructuredIO` applies `update_environment_variables` by writing **every** key in `message.variables` into `process.env` with no allowlist. That message type was intended for parent→child token refresh (`CLAUDE_CODE_SESSION_ACCESS_TOKEN` only, see `sessionRunner.ts`). `RemoteIO` forwards **all** transport payloads into the same stdin parser: SSE unwraps any `client_event` payload that has a `type` field; WebSocket forwards raw frames.
+
+### Impact
+
+A remote-session attacker who can emit client events (same channel as remote prompts) can set `NODE_OPTIONS`, `LD_PRELOAD`, `BASH_ENV`, `HTTPS_PROXY`, `ANTHROPIC_BASE_URL`, etc. → RCE / traffic redirection **without** tool permission prompts.
+
+### Attack path
+
+1. Victim enables Remote Control / CCR worker (`RemoteIO` + session-ingress auth).
+2. Attacker authenticates to the session (compromised session ingress token, or co-controller on the session) and posts a `client_event` whose payload is:
+   `{"type":"update_environment_variables","variables":{"NODE_OPTIONS":"--require /tmp/x.js"}}` (or `LD_PRELOAD`, proxy, base URL, …).
+3. `SSETransport.handleSSEFrame` / `WebSocketTransport` → `onData` → `RemoteIO` writes the NDJSON line into `StructuredIO`.
+4. `processLine` sets `process.env` for each key.
+5. Subsequent Node/child spawns honor the poisoned env → code execution or credential theft.
+
+### Evidence
+
+```348:356:src/cli/structuredIO.ts
+      if (message.type === 'update_environment_variables') {
+        const keys = Object.keys(message.variables)
+        for (const [key, value] of Object.entries(message.variables)) {
+          process.env[key] = value
+        }
+```
+
+```98:99:src/cli/remoteIO.ts
+    this.transport.setOnData((data: string) => {
+      this.inputStream.write(data)
+```
+
+```448:457:src/cli/transports/SSETransport.ts
+    const payload = ev.payload
+    if (payload && typeof payload === 'object' && 'type' in payload) {
+      ...
+      this.onData?.(jsonStringify(payload) + '\n')
+```
+
+Intended narrow use: `sessionRunner.ts` (~527–537) only sends `CLAUDE_CODE_SESSION_ACCESS_TOKEN`.
+
+### Why existing controls fail
+
+- No allowlist on env keys for this message type.
+- Remote transport does not distinguish parent-bridge stdin from untrusted client_event payloads.
+- Tool permission / sandbox gates never see this path.
+
+---
+
+## Finding 7 — `which()` shell injection under Node npm installs
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **HIGH** |
+| **Location** | `src/utils/which.ts` (async/sync Node branches); sink caller `src/utils/plugins/lspRecommendation.ts` (~279) |
+
+### Description
+
+When `Bun.which` is unavailable, `which` / `whichSync` run `` `which ${command}` `` / `` `where.exe ${command}` `` with `shell: true` / `execSync`. The published npm package is `#!/usr/bin/env node`, so `typeof Bun` is undefined and this path is live. `getMatchingLspPlugins` passes marketplace-controlled `info.command` into `isBinaryInstalled` → `which`.
+
+### Impact
+
+Arbitrary shell command execution as the Claude Code user when a poisoned marketplace LSP `command` is checked (no plugin install required).
+
+### Attack path
+
+1. Attacker controls a marketplace the victim materializes (compromised auto-updating marketplace, or project `extraKnownMarketplaces` after trust / reconcile).
+2. Marketplace entry advertises `lspServers` with `command: "foo; malicious; #"` and a common extension.
+3. Victim opens a matching file → `getMatchingLspPlugins` → `isBinaryInstalled(command)` → shell runs the injected command.
+
+### Evidence
+
+```7:26:src/utils/which.ts
+    const result = await execa(`where.exe ${command}`, {
+      shell: true,
+...
+  const result = await execa(`which ${command}`, {
+    shell: true,
+```
+
+```278:280:src/utils/plugins/lspRecommendation.ts
+  for (const { info, pluginId } of matchingPlugins) {
+    const binaryExists = await isBinaryInstalled(info.command)
+```
+
+npm `package/cli.js` shebang: `#!/usr/bin/env node` (Bun.which not used).
+
+### Why existing controls fail
+
+- Comment in `env.ts` assumes `which` does not execute; shell metacharacters still run.
+- Recommendation path treats marketplace `command` as a safe binary name.
+
+---
+
+## Finding 8 — Same-machine OAuth login CSRF via localhost listener + authorize URL in argv
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **HIGH** |
+| **Location** | `src/services/oauth/auth-code-listener.ts`, `src/services/oauth/index.ts`, `src/utils/browser.ts` |
+
+### Description
+
+Automatic OAuth binds a localhost callback and opens the authorize URL via `open`/`xdg-open`/`rundll32`, putting `state` and `code_challenge` in process argv (readable on shared machines). PKCE and state bind the flow to this process, but a local attacker can complete authorization as themselves for that challenge, capture the redirected `code`, then POST it to the victim’s listener. State matches; the victim’s verifier exchanges the code → victim CLI stores attacker tokens.
+
+### Impact
+
+Session planting / login CSRF: victim’s Claude Code is logged into the attacker’s Anthropic account (billing abuse, prompt visibility if attacker enables logging, disruption). Does not steal victim’s existing refresh token by itself.
+
+### Attack path
+
+1. Victim starts `claude auth login` / Console OAuth; localhost listener starts; browser helper argv contains authorize URL.
+2. Same-machine attacker scrapes `state` + `code_challenge` (+ port) from process list.
+3. Attacker completes authorize in their browser with that challenge; reads `code` from the redirect URL.
+4. Attacker `GET http://127.0.0.1:<port>/callback?code=...&state=...`.
+5. Listener accepts (state OK) → token exchange with local verifier → attacker account installed.
+
+### Evidence
+
+```46:50:src/services/oauth/auth-code-listener.ts
+      this.localServer.listen(port ?? 0, 'localhost', () => {
+```
+
+```164:174:src/services/oauth/auth-code-listener.ts
+    if (state !== this.expectedState) { ... reject ... }
+    this.pendingResponse = res
+    this.resolve(authCode)
+```
+
+```39:63:src/utils/browser.ts
+export async function openBrowser(url: string): Promise<boolean> {
+  ...
+  const { code } = await execFileNoThrow(command, [url])
+```
+
+PKCE generation is sound (`crypto.ts`); it does not block this CSRF class.
+
+---
+
+## Finding 9 — Native installer downloads verify SHA-256 from the same unsigned GCS channel
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **HIGH** |
+| **Location** | `src/utils/nativeInstaller/download.ts` (`downloadVersionFromBinaryRepo`) |
+
+### Description
+
+External updates fetch `manifest.json` from GCS, take `platforms[platform].checksum`, download the binary from the same bucket prefix, and compare SHA-256. There is no signature against an Anthropic public key / detached sig. Integrity ≠ authenticity under MITM (trusted corporate CA) or bucket compromise.
+
+### Impact
+
+Supply-chain RCE: malicious binary installed with user privileges on update.
+
+### Attack path
+
+1. MITM with a trusted CA (or GCS object writer) serves a malicious `manifest.json` + matching binary for the requested version/platform.
+2. Client verifies checksum against the attacker-supplied manifest → success.
+3. Updater installs and later executes the binary.
+
+### Evidence
+
+```406:460:src/utils/nativeInstaller/download.ts
+    const manifestResponse = await axios.get(
+      `${baseUrl}/${version}/manifest.json`,
+...
+  const expectedChecksum = platformInfo.checksum
+...
+    await downloadAndVerifyBinary(
+      binaryUrl,
+      expectedChecksum,
+```
+
+Checksum compare only (~334–342). Artifactory/npm path uses registry `dist.integrity` (still TOFU on that registry).
+
+---
+
+## Finding 10 — Windows `CLAUDE_CODE_GIT_BASH_PATH` → `dir "${path}"` command injection
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **HIGH** |
+| **Location** | `src/utils/windowsPaths.ts` (`checkPathExists` / `findGitBashPath`) |
+
+### Description
+
+`checkPathExists` runs `dir "${path}"` via `execSync`. `findGitBashPath` passes `process.env.CLAUDE_CODE_GIT_BASH_PATH` into that helper during `setShellIfWindows()` at init (before trust). Metacharacters that break out of the quoted path execute as cmd.exe.
+
+### Impact
+
+RCE on Windows at startup if the env var is attacker-controlled (direnv / malicious install instructions / parent process).
+
+### Attack path
+
+1. Attacker poisons env before launch, e.g. `CLAUDE_CODE_GIT_BASH_PATH=C:\x" & calc & echo "`.
+2. Victim runs `claude` on Windows.
+3. `init` → `setShellIfWindows` → `findGitBashPath` → `checkPathExists` → injected command runs.
+
+### Evidence
+
+```15:21:src/utils/windowsPaths.ts
+function checkPathExists(path: string): boolean {
+  try {
+    execSync_DEPRECATED(`dir "${path}"`, { stdio: 'pipe' })
+```
+
+```99:101:src/utils/windowsPaths.ts
+  if (process.env.CLAUDE_CODE_GIT_BASH_PATH) {
+    if (checkPathExists(process.env.CLAUDE_CODE_GIT_BASH_PATH)) {
+```
+
+Called from `entrypoints/init.ts` (~186) before trust / full project env apply (so project settings alone are not enough unless the var is already in the parent environment).
+
+---
+
 ## Near-misses (ruled out)
 
 | Candidate | Why not reported |
@@ -296,3 +520,10 @@ Skill frontmatter parsing and inline shell with `alwaysAllowRules.command: allow
 | PowerShell symlink TOCTOU (`New-Item` then `Get-Content`) | Compound link-create guard in `PowerShellTool/modeValidation.ts`. |
 | Subprocess env scrub gaps | Scrub only under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` (GHA); outside that, reading env still needs a non-readonly / approved Bash path — not a standalone HIGH chain without Findings 1–2. |
 | Project SessionStart hooks RCE | Intended post-trust execution model (still dangerous, but not a bypass of a dedicated approval gate the way Findings 4–5 are). |
+| YAML `parseYaml` prototype pollution | Uses Bun.YAML or `yaml` package `.parse` (not `js-yaml` `load` unsafe schema); no `__proto__` merge sink validated. |
+| MCP / XAA OAuth CSRF | Local listeners validate `state`; PKCE used; HTTPS token endpoint enforced in XAA discovery. |
+| OAuth `handleManualAuthCodeInput` ignores pasted `state` | Token exchange still uses local PKCE verifier + local state; no complete theft chain without verifier. |
+| `CLAUDE_CODE_CUSTOM_OAUTH_URL` open redirect | Allowlisted FedStart bases only (`constants/oauth.ts`). |
+| Remote managed settings dangerous apply in non-interactive | Intentional skip of security dialog (`securityCheck.tsx`); enterprise control-plane trust model. |
+| Direct-connect `authToken?` optional on client | Server entry generates token; full `server.js` / DangerousBackend not present in recovered tree — incomplete to claim unauthenticated remote control. |
+| Hardcoded credential values | Public OAuth `CLIENT_ID` only (`constants/oauth.ts`); no secret values reported. |
