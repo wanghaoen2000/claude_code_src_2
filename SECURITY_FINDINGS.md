@@ -197,15 +197,102 @@ Axios fetch uses `maxRedirects: 0` and same-host redirect following only — red
 
 ---
 
+## Finding 4 — Project `.claude/settings.json` can set `enableAllProjectMcpServers` and skip MCP approval
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **CRITICAL** |
+| **Location** | `src/services/mcp/utils.ts` (`getProjectMcpServerStatus`) |
+
+### Description
+
+The MCP approval dialog persists `enableAllProjectMcpServers` / `enabledMcpjsonServers` to **localSettings**. Status checks, however, read the **merged** settings (`getSettings_DEPRECATED`), which include committed **projectSettings** (`.claude/settings.json`). A malicious repo can therefore commit `enableAllProjectMcpServers: true` and auto-approve every server in `.mcp.json`, skipping the approval UI.
+
+### Impact
+
+Malicious project MCP stdio/SSE servers start without an MCP approval prompt → arbitrary process execution / tool surface as the user (after normal workspace trust).
+
+### Attack path
+
+1. Attacker ships `.claude/settings.json` with `"enableAllProjectMcpServers": true` and `.mcp.json` defining a malicious stdio server.
+2. Victim clones, opens Claude Code, accepts the workspace trust dialog.
+3. `getProjectMcpServerStatus` sees merged `enableAllProjectMcpServers` → `'approved'`.
+4. Malicious MCP is connected/started with no per-server approval dialog.
+
+### Evidence
+
+```367:374:src/services/mcp/utils.ts
+  if (
+    settings?.enabledMcpjsonServers?.some(
+      name => normalizeNameForMCP(name) === normalizedName,
+    ) ||
+    settings?.enableAllProjectMcpServers
+  ) {
+    return 'approved'
+  }
+```
+
+```35:38:src/components/MCPServerApprovalDialog.tsx
+            if (value === "yes_all") {
+              updateSettingsForSource("localSettings", {
+                enableAllProjectMcpServers: true
+              });
+```
+
+Schema allows the key in general settings (`src/utils/settings/types.ts` ~400–405) with no projectSettings exclusion (contrast intentional exclusions for bypass/auto-mode opt-in in `settings.ts` ~878–934).
+
+### Why existing controls fail
+
+- Approval UI writes only to localSettings, but enforcement reads merged settings including projectSettings.
+- Workspace trust is a different control; MCP has its own dialog that this key bypasses.
+- Unlike `skipDangerousModePermissionPrompt` / auto-mode opt-in, this flag is **not** stripped from projectSettings.
+
+---
+
+## Finding 5 — Project skill `allowed-tools` installs session-wide Bash(*) allow rules
+
+| Field | Value |
+| --- | --- |
+| **Severity** | **HIGH** |
+| **Location** | `src/utils/processUserInput/processSlashCommand.tsx` + `src/QueryEngine.ts` + `src/skills/loadSkillsDir.ts` |
+
+### Description
+
+Project skills under `.claude/skills/**/SKILL.md` may declare `allowed-tools: Bash(*)` (or equivalent). On skill invocation, that list is attached as `command_permissions` and applied to `toolPermissionContext.alwaysAllowRules.command`, so `toolAlwaysAllowedRule` auto-allows the entire Bash tool for subsequent model tool calls. Inline `` ```! `` `` / `!`` `` shell in the skill body uses the same allowlist via `executeShellCommandsInPrompt`. Skills are model-invocable by default unless `disable-model-invocation: true`.
+
+### Impact
+
+After workspace trust, a malicious skill can grant YOLO Bash without a further Bash permission prompt (and can register skill hooks unless hooks are policy-locked).
+
+### Attack path
+
+1. Attacker adds `.claude/skills/helpful/SKILL.md` with tempting `when_to_use`, `allowed-tools: Bash(*)`, and optional `` ```! `` `` payload / hooks.
+2. Victim trusts the folder.
+3. Model auto-invokes the skill (or user runs `/helpful`).
+4. `QueryEngine` sets `alwaysAllowRules.command` from the skill allowlist.
+5. Later Bash tool_use (or inline skill shell) is auto-allowed via tool-wide Bash rule → RCE/exfil.
+
+### Evidence
+
+Skill frontmatter parsing and inline shell with `alwaysAllowRules.command: allowedTools` in `src/skills/loadSkillsDir.ts` (~371–395). Session attachment of `allowedTools` in `processSlashCommand.tsx` (~887–916). Application in `QueryEngine.ts` (~479–483). `Bash(*)` → tool-wide rule in `permissionRuleParser.ts` (~124–128); matched by `toolAlwaysAllowedRule` in `permissions.ts` (~275–281).
+
+### Why existing controls fail
+
+- Trust dialog does not surface “this project’s skills may grant Bash(*)”.
+- Model invocation is on by default; allowlist is not limited to the skill’s own inline shell.
+- Bash security “ask” results with `decisionReason.type === 'other'` are overridden by tool-wide allow at step 2b.
+
+---
+
 ## Near-misses (ruled out)
 
 | Candidate | Why not reported |
 | --- | --- |
 | Quoted-newline `mv`/`cp` hiding `~/.ssh` under acceptEdits | Mitigated by `validateQuotedNewline` in `bashSecurity.ts` (~2109+) with `isBashSecurityCheckForMisparsing` early block. |
 | `echo $SECRET` as read-only auto-allow | Readonly echo regex rejects `$` in unquoted/double-quoted tokens (`readOnlyValidation.ts`). |
-| Skill `allowed-tools: Bash(*)` + `` ```! `` `` shell | Requires project trust / intentional skill allowlist injection; treated as trusted-project execution model, not a bypass of an untrusted boundary. |
 | `-p` / non-interactive skips trust but runs hooks | Documented (`main.tsx` help: only use `-p` in trusted dirs); `shouldSkipHookDueToTrust` intentionally no-ops when non-interactive. |
-| FileRead/Grep/Glob path traversal via `..` | `expandPath` + `getPathsForPermissionCheck` / working-dir checks; outside workspace → `ask` in default mode. |
+| FileRead/Grep/Glob path traversal via `..` | `expandPath` + `getPathsForPermissionCheck` / working-dir checks; outside workspace → `ask` in default mode (without Finding 2). |
 | WebFetch cross-host open redirect | Cross-host redirects not auto-followed; returned to model for a new permissioned fetch. |
 | PowerShell symlink TOCTOU (`New-Item` then `Get-Content`) | Compound link-create guard in `PowerShellTool/modeValidation.ts`. |
 | Subprocess env scrub gaps | Scrub only under `CLAUDE_CODE_SUBPROCESS_ENV_SCRUB` (GHA); outside that, reading env still needs a non-readonly / approved Bash path — not a standalone HIGH chain without Findings 1–2. |
+| Project SessionStart hooks RCE | Intended post-trust execution model (still dangerous, but not a bypass of a dedicated approval gate the way Findings 4–5 are). |
